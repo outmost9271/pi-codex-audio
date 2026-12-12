@@ -57,7 +57,7 @@ function describe({ id, path, start, end, samples, expires }) {
 }
 
 function lookup(map, id) {
-  if (!map.has(id)) throw failure('AUDIO_UNKNOWN_ID', '关联编号不存在，请通过 audio_list 检查当前会话。', { id });
+  if (!map.has(id)) throw failure('AUDIO_UNKNOWN_ID', '关联编号不存在，请通过 audio list 检查当前会话。', { id });
   return map.get(id);
 }
 
@@ -103,9 +103,9 @@ export class AudioSession {
     return file;
   }
 
-  async execute({ name, args, cwd, signal, callId, cache }) {
+  async execute({ name, args, cwd, signal, callId, command, cache }) {
     signal.throwIfAborted();
-    if (name === 'audio_info') {
+    if (name === 'info') {
       const files = [];
       for (const path of args.files) {
         try {
@@ -120,9 +120,9 @@ export class AudioSession {
       }
       return { success: files.every(f => !f.error), files };
     }
-    if (name === 'audio_list') return { success: true, attachments: [...this.slots.values()].map(describe), budget: budget(this.slots.values()) };
-    const editing = name === 'audio_edit';
-    if (!editing && name !== 'audio_attach') throw failure('AUDIO_TOOL', '未知工具。');
+    if (name === 'list') return { success: true, attachments: [...this.slots.values()].map(describe), budget: budget(this.slots.values()) };
+    const editing = name === 'edit';
+    if (!editing && name !== 'attach') throw failure('AUDIO_TOOL', '未知音频操作。');
     if (editing && args.clear === true) {
       if (args.changes !== undefined) throw failure('AUDIO_EDIT', 'clear 和 changes 只能指定一个。');
       const removed = [...this.slots.keys()];
@@ -150,7 +150,7 @@ export class AudioSession {
           if (item.start === undefined && item.end === undefined) throw failure('AUDIO_EDIT', '更新时请指定开始或结束时间。');
         } else if ((item.id !== undefined) === (item.path !== undefined) ||
           (item.id !== undefined && (item.start !== undefined || item.end !== undefined))) {
-          throw failure('AUDIO_ATTACH', '请使用 path 和可选范围，或仅用 id 重听。修改范围请用 audio_edit。');
+          throw failure('AUDIO_ATTACH', '请使用 path 和可选范围，或仅用 id 重听。修改范围请用 audio edit。');
         }
         const prior = item.id !== undefined ? lookup(this.slots, item.id) : undefined;
         const file = prior?.file ?? this.selected(item.path, cwd);
@@ -199,7 +199,7 @@ export class AudioSession {
     signal.throwIfAborted();
     this.slots = next; this.seq = seq;
     for (const id of removed) this.pending.delete(id);
-    for (const id of activate) this.pending.set(id, { call: callKey(callId), name });
+    for (const id of activate) this.pending.set(id, { call: callKey(callId), command });
     const entries = [...activate].map(id => ({ ...describe(next.get(id)), reused: next.get(id).reused }));
     return { success: true, [editing ? 'updated' : 'attached']: entries, removed, budget: totals };
   }
@@ -209,14 +209,22 @@ export class AudioSession {
   project(body, authorized) {
     if (!this.pending.size || !Array.isArray(body?.input)) return;
     const calls = new Map();
-    for (const [id, { call, name }] of this.pending) {
-      if (!calls.has(call)) calls.set(call, { name, rows: [] });
+    for (const [id, { call, command }] of this.pending) {
+      if (!calls.has(call)) calls.set(call, { command, rows: [] });
       calls.get(call).rows.push(this.slots.get(id));
     }
+    // A normal Bash command printing identical JSON must never activate a clip.
     const latest = new Map();
     for (const item of body.input) {
-      if (item.type === 'function_call') latest.set(item.call_id, item.name);
-      if (item.type === 'function_call_output' && latest.get(item.call_id) === calls.get(item.call_id)?.name && calls.has(item.call_id)) {
+      const batch = calls.get(item.call_id);
+      if (!batch) continue;
+      if (item.type === 'function_call') {
+        latest.delete(item.call_id);
+        if (item.name !== 'bash' || typeof batch.command !== 'string') continue;
+        try {
+          if (JSON.parse(item.arguments).command === batch.command) latest.set(item.call_id, true);
+        } catch { /* malformed or unrelated history */ }
+      } else if (item.type === 'function_call_output' && latest.get(item.call_id) === true) {
         latest.set(item.call_id, item);
       }
     }

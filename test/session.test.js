@@ -19,9 +19,9 @@ function fixture() {
     if (state.failAt === uploads.length) throw failure('FILE_HTTP', '上游失败');
     return { id: 'file-remote' + uploads.length, reused: false };
   } };
-  const run = (name, args, signal) => s.run({ name, args, signal, cwd: '.', callId: 'call1|fc1', cache });
-  return { s, uploads, state, run, add: (items, signal) => run('audio_attach', { items }, signal),
-    edit: changes => run('audio_edit', { changes }), list: () => run('audio_list', {}) };
+  const run = (name, args, signal) => s.run({ name, args, signal, cwd: '.', callId: 'call1|fc1', command: 'audio attach a.wav --end 900', cache });
+  return { s, uploads, state, run, add: (items, signal) => run('attach', { items }, signal),
+    edit: changes => run('edit', { changes }), list: () => run('list', {}) };
 }
 const a = { path: 'a.wav', end: 900 };
 const b = { path: 'b.mp3', end: 450 };
@@ -110,7 +110,7 @@ test('非法组合、重复变更、冲突及过长范围均不修改状态', as
   for (const changes of [[], [update('a1', 100), remove('a1')], [remove('missing')], [update('a1', 30)], [{ ...remove('a1'), start: 0 }]]) {
     await assert.rejects(edit(changes));
   }
-  await assert.rejects(run('audio_edit', { clear: true, changes: [remove('a1')] }));
+  await assert.rejects(run('edit', { clear: true, changes: [remove('a1')] }));
   assert.deepEqual(await list(), before);
 });
 
@@ -141,9 +141,13 @@ test('并发调用串行提交，避免各自通过最终超限', async () => {
 test('仅投递给当前配对调用；身份切换、同编号历史、其它音频、工具参数和原始历史不受污染', async () => {
   const { add, s } = fixture();
   await add([a]);
-  const pair = () => [{ type: 'function_call', name: 'audio_attach', call_id: 'call1', arguments: '{}' },
+  const pair = () => [{ type: 'function_call', name: 'bash', call_id: 'call1', arguments: JSON.stringify({ command: 'audio attach a.wav --end 900' }) },
     { type: 'function_call_output', call_id: 'call1', output: 'text' }];
   const body = { model: MODEL, input: [...pair(), ...pair()] };
+  for (const wrong of [{ name: 'other' }, { arguments: '{}' }, { arguments: '{' }, { arguments: '{"command":"echo hi"}' }]) {
+    const input = pair(); Object.assign(input[0], wrong);
+    assert.ok(!JSON.stringify(s.project({ model: MODEL, input }, true)).includes('file-remote'));
+  }
   const copy = structuredClone(body);
   const changed = s.project(body, true);
   assert.deepEqual(body, copy);

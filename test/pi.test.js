@@ -15,7 +15,8 @@ const extension = process.env.PI_AUDIO_EXT
   : fileURLToPath(new URL("../src/index.js", import.meta.url));
 const options = { skip: !bin && "未设置 PI_BIN", timeout: 60_000 };
 const model = "gpt-6.3-astra";
-const toolNames = ["audio_attach", "audio_edit", "audio_info", "audio_list"];
+const toolNames = ["bash", "read"];
+const skill = resolve(extension, "../../skills/audio/SKILL.md");
 
 // 仅将方法、原始 URL 和请求体交给固定的回环地址；不转发认证头，也不跟随重定向。
 function entry(origin) {
@@ -29,7 +30,19 @@ async function mockFetch(input, init) {
     body: await request.arrayBuffer(),
   });
 }
-export default pi => registerAudio(pi, { testOrigin, fetch: mockFetch });
+export default pi => {
+  // Simulate a previously loaded extension adding a PATH prefix to all commands.
+  pi.on('tool_call', event => {
+    if (event.toolName === 'bash') event.input.command = 'export PI_FIXTURE=ok\\n' + event.input.command;
+  });
+  registerAudio(pi, { testOrigin, fetch: mockFetch });
+  pi.on('tool_call', event => {
+    if (event.toolName === 'bash' && event.input.command === ':') {
+      if (event.input.timeout === 42) return { block: true, reason: 'fixture blocked' };
+      if (event.input.timeout === 43) event.input.command = 'exit 1';
+    }
+  });
+};
 `;
 }
 
@@ -97,14 +110,16 @@ function checkClip(cwd, bytes, [seconds, hz]) {
 
 function reply(n, call) {
   const response = { id: `resp_${n}`, model };
-  const item = call
-    ? { type: "function_call", id: `fc_${n}`, call_id: call.id, name: call.name, arguments: JSON.stringify(call.args), status: "completed" }
-    : { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "完成", annotations: [] }] };
+  const output = call ? [call].flat().map(c => ({ type: 'function_call', id: `fc_${c.id}`, call_id: c.id,
+    name: c.name, arguments: JSON.stringify(c.args), status: 'completed' }))
+    : [{ type: 'message', id: `msg_${n}`, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '完成', annotations: [] }] }];
   return [
     { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", arguments: "", content: [] } },
-    { type: "response.output_item.done", output_index: 0, item },
-    { type: "response.completed", response: { ...response, status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ...output.flatMap((item, output_index) => [
+      { type: 'response.output_item.added', output_index, item: { ...item, status: 'in_progress', arguments: '', content: [] } },
+      { type: 'response.output_item.done', output_index, item },
+    ]),
+    { type: "response.completed", response: { ...response, status: "completed", output, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
   ].map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 }
 
@@ -126,9 +141,16 @@ function checkRequest(cwd, files, raw, previous) {
   const declarations = [...(request.tools ?? []), ...request.input.filter(i => i.type === "additional_tools").flatMap(i => i.tools)];
   assert.deepEqual(declarations.filter(t => t.type === "function").map(t => t.name).sort(), toolNames);
 
-  const expected = previous?.clips ?? [];
-  assert.equal(count, expected.length, `${previous?.name ?? "用户提示"} 后的音频块数`);
-  if (!previous) return;
+  const calls = previous ? [previous].flat() : [];
+  assert.equal(count, calls.flatMap(c => c.clips ?? []).length, '请求中附加的音频总数');
+  for (const call of calls) checkOutput(cwd, files, request, call);
+}
+
+function checkOutput(cwd, files, request, previous) {
+  const expected = previous.clips ?? [];
+  const original = request.input.find(i => i.type === 'function_call' && i.call_id === previous.id);
+  assert.equal(original?.name, previous.name);
+  assert.deepEqual(JSON.parse(original.arguments), previous.args, '模型历史必须保留原始命令');
   const outputs = request.input.filter(i => i.type === "function_call_output" && i.call_id === previous.id);
   assert.equal(outputs.length, 1, `缺少或重复的 ${previous.id} 工具输出`);
   const { output } = outputs[0];
@@ -171,20 +193,24 @@ function checkTools(events, calls) {
   const starts = events.filter(e => e.type === "tool_execution_start");
   assert.deepEqual(starts.map(e => [e.toolName, e.args]), calls.map(c => [c.name, c.args]));
   const results = events.filter(e => e.type === "tool_execution_end");
-  assert.deepEqual(results.map(e => e.toolName), calls.map(c => c.name));
-  return results.map((e, i) => {
-    const call = calls[i];
+  assert.equal(results.length, calls.length);
+  return calls.map(call => {
+    const e = results.find(item => item.toolCallId.split('|')[0] === call.id);
+    assert.equal(e?.toolName, call.name);
     assert.equal(e.toolCallId.split("|")[0], call.id);
-    assert.equal(typeof e.durationMs, "number", `${call.name} 未实际执行`);
+    if (!call.blocked) assert.equal(typeof e.durationMs, "number", `${call.name} 未实际执行`);
     const { content } = e.result;
     assert.deepEqual(content.map(p => p.type), ["text"]);
     const text = content[0].text;
     assert.equal(e.isError, Boolean(call.error), `${call.name}: ${text}`);
+    if (call.output) { assert.match(text, call.output); return text; }
+    assert.equal(e.result.structuredContent?.output, text);
+    assert.equal(e.result.structuredContent?.exit_code, e.isError ? 1 : 0);
     const result = JSON.parse(text);
     assert.equal(result.success, !e.isError, `${call.name} 的 JSON 与 RPC 状态不一致`);
     if (call.error) {
       const errors = result.files ?? [result];
-      assert.equal(errors.length, call.args.files?.length ?? 1);
+      assert.equal(errors.length, call.files ?? 1);
       for (const item of errors) assert.equal(item.error, call.error, text);
     }
     return result;
@@ -240,7 +266,7 @@ async function run(t, exercise) {
   await writeFile(loader, entry(origin));
   child = spawn(bin.includes(sep) ? resolve(bin) : bin, [
     "--mode", "rpc", "--agent-dir", agent, "--session-dir", sessions, "--offline", "--no-approve",
-    "--no-extensions", "--no-builtin-tools", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes",
+    "--no-extensions", "--tools", "bash,read", "--no-skills", "--skill", skill, "--no-context-files", "--no-prompt-templates", "--no-themes", "--no-mcp",
     "--model", `openai-codex/${model}`, "-e", loader,
   ], { cwd, timeout: 45_000, killSignal: "SIGKILL", env: {
     HOME: root, TMPDIR: root, PATH: process.env.PATH, NO_PROXY: "127.0.0.1",
@@ -279,16 +305,18 @@ async function run(t, exercise) {
   assert.equal(state.model.provider, "openai-codex");
   assert.equal(state.model.id, model);
   assert.equal(state.model.baseUrl, origin);
+  const commands = await rpc('get_commands');
+  assert.equal(commands.commands.filter(c => c.name === 'skill:audio').length, 1);
   const history = [];
   async function prompt(message, ...calls) {
-    script = calls.map((c, i) => ({ ...c, id: `call_${serial + i + 1}` }));
+    script = calls.map((c, i) => [c].flat().map((one, j) => ({ ...one, id: `call_${serial + i + 1}_${j}` })));
     step = 0;
     const events = await rpc("prompt", message);
     const last = events.findLast(e => e.type === "message_end" && e.message.role === "assistant")?.message;
     assert.equal(last?.stopReason, "stop", last?.errorMessage ?? stderr);
     assert.equal(step, calls.length + 1, `推理请求数：${message}`);
-    history.push(...calls.map(c => c.name));
-    return checkTools(events, script);
+    history.push(...calls.flat().map(c => c.name));
+    return checkTools(events, script.flat());
   }
   await exercise({ prompt, files, cwd });
   const names = messages => messages.filter(m => m?.role === "toolResult").map(m => m.toolName);
@@ -311,10 +339,11 @@ function ranges(rows) {
   return rows.map(({ id, path, start, end, duration }) => [id, path, start, end, duration]);
 }
 
-const info = { name: "audio_info", args: { files: ["a.wav", "b.wav"] } };
-const list = { name: "audio_list", args: {} };
-const attach = (items, clips) => ({ name: "audio_attach", args: { items }, clips });
-const edit = (args, clips) => ({ name: "audio_edit", args, clips });
+const cmd = (command, clips) => ({ name: 'bash', args: { command }, clips });
+const info = { ...cmd('audio info a.wav b.wav'), files: 2 };
+const list = cmd('audio list');
+const attach = (items, clips) => cmd(`audio attach --json '${JSON.stringify(items)}'`, clips);
+const edit = (args, clips) => cmd(args.clear ? 'audio clear' : `audio edit --json '${JSON.stringify(args.changes)}'`, clips);
 const fails = (call, error) => ({ ...call, error });
 
 test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听", options, t => run(t, async ({ prompt, files }) => {
@@ -340,7 +369,7 @@ test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听
   assert.deepEqual(ranges(after.attachments), [["a1", "a.wav", 0, 0.3, 0.3]]);
   await prompt("仅用文字说明变化");
   await prompt("尝试重听已撤销的片段", fails(attach([{ id: "a2" }]), "AUDIO_UNKNOWN_ID"));
-  await prompt("重听刚才更新的片段", attach([{ id: "a1" }], [[0.3, 440]]));
+  await prompt("重听刚才更新的片段", cmd('audio replay a1', [[0.3, 440]]));
   assert.equal(files.size, 3, "重听应复用已就绪的更新片段");
   await prompt("只回答文字");
   const [cleared, empty] = await prompt("清空全部关联", edit({ clear: true }), list);
@@ -359,6 +388,41 @@ test("Pi：裸文件名不授权读取，反向区间失败，非零起点取到
   assert.equal(files.size, 0);
   await prompt("听 @a.wav", fails(attach([{ path: "a.wav", start: 0.6, end: 0.2 }]), "AUDIO_RANGE"));
   assert.equal(files.size, 0);
-  await prompt("听 @a.wav", attach([{ path: "a.wav", start: 0.6, end: 0.9 }], [[0.3, 660]]));
+  await prompt("听 @a.wav", cmd('audio attach a.wav --start 0.6 --end 0.9', [[0.3, 660]]));
   await prompt("只用文字回答");
+  await prompt('改范围', cmd('audio edit a1 --start 0 --end 0.2', [[0.2, 440]]));
+  await prompt('取消', cmd('audio detach a1'), list);
+}));
+
+test('Pi：同轮不同调用按顺序提交，音频编号各归其主，普通命令保持原样', options, t => run(t, async ({ prompt, files }) => {
+  const [first, , second, after] = await prompt('听 @a.wav 和 @b.wav', [
+    cmd('audio attach a.wav --end 0.2', [[0.2, 440]]),
+    { ...cmd('printf ordinary'), output: /^ordinary$/ },
+    cmd('audio attach b.wav', [[0.75, 880]]), list,
+  ]);
+  assert.equal(first.attached[0].id, 'a1');
+  assert.equal(second.attached[0].id, 'a2');
+  assert.equal(after.attachments.length, 2);
+  await prompt('倒序听', cmd('audio replay a2 a1', [[0.75, 880], [0.2, 440]]));
+  const [, empty] = await prompt('取消全部关联', [cmd('audio detach a1 a2'), list]);
+  assert.equal(empty.attachments.length, 0);
+  assert.equal(files.size, 2);
+}));
+
+test('Pi：只接管独立虚拟命令，普通 Bash、技能、拦截失败和历史隔离', options, t => run(t, async ({ prompt, files, cwd }) => {
+  const text = (command, output) => ({ ...cmd(command), output });
+  await prompt('查帮助', { name: 'read', args: { path: skill }, output: /audio attach/ },
+    text('audio --help', /audio replay/), text('audio edit --help', /audio edit --json/));
+  await prompt('检查原生命令', text('printf "%s" "$PI_FIXTURE"', /^ok$/),
+    text('printf "audio list"', /^audio list$/), text('command -v audio || printf absent', /^absent$/));
+  await prompt('听 @a.wav', fails(cmd('audio attach a.wav && touch SHOULD_NOT_EXIST'), 'AUDIO_USAGE'),
+    fails(cmd('audio attach $(touch SHOULD_NOT_EXIST)'), 'AUDIO_USAGE'));
+  await assert.rejects(access(join(cwd, 'SHOULD_NOT_EXIST')));
+  for (const timeout of [42, 43]) {
+    await prompt('检查宿主拦截', { ...cmd('audio attach a.wav'), args: { command: 'audio attach a.wav', timeout },
+      blocked: timeout === 42, error: true, output: timeout === 42 ? /fixture blocked/ : /1/ });
+  }
+  const [empty] = await prompt('检查关联', list);
+  assert.deepEqual(empty.attachments, []);
+  assert.equal(files.size, 0);
 }));

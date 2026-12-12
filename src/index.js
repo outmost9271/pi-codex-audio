@@ -1,62 +1,65 @@
 import { join } from 'node:path';
-import { Type } from 'typebox';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
+import { isAudioCommand, parseCommand } from './commands.js';
 import * as media from './media.js';
 import { AudioSession, errorData } from './session.js';
 import { FileCache, FileService, identity, supports, failure } from './storage.js';
 
-const object = fields => Type.Object(fields, { additionalProperties: false });
-const many = item => Type.Array(item, { minItems: 1, maxItems: 128 });
-const path = Type.String({ minLength: 1, maxLength: 4096, description: 'Exact local audio path explicitly mentioned by the user with @.' });
-const id = Type.String({ pattern: '^a[1-9][0-9]*$', description: 'Session attachment ID from audio_list or audio_attach.' });
-const range = {
-  start: Type.Optional(Type.Number({ description: 'Start in seconds, inclusive. Negative means seconds from the end.' })),
-  end: Type.Optional(Type.Number({ minimum: 0, description: 'Absolute end time in seconds, exclusive.' })),
-};
-const tools = [
-  {
-    name: 'audio_info', label: '音频信息',
-    description: 'Inspect multiple user-selected local recordings: duration, codec, size and existing links. No upload. Times in seconds.',
-    parameters: object({ files: many(path) }),
-  }, {
-    name: 'audio_attach', label: '关联或重听音频',
-    description: 'Listen to actual audio now. In one call attach one or more @ files with optional start/end in seconds, or replay existing links by id alone. Omit bounds for full file. Audio is supplied only to the next inference. Up to 1200 s per clip, 64 MiB decoded across all links. Never use read for audio.',
-    parameters: object({ items: many(object({ path: Type.Optional(path), id: Type.Optional(id), ...range })) }),
-    promptSnippet: 'Listen to selected audio files or replay associated clips by ID.',
-    promptGuidelines: [
-      'Use audio_attach directly when asked to listen to @ recordings. Supply all clips needed for comparison in one batch. Use audio_info for unknown durations. Do not use shell, generic read, or codemode for listening.',
-      'Only a fresh audio_attach or audio_edit update supplies actual sound. Use audio_list for IDs and audio_attach with id to listen again when necessary. For long recordings take timestamped notes and move the time window with audio_edit. Never invent unheard information.',
-    ],
-  }, {
-    name: 'audio_edit', label: '编辑或取消音频关联',
-    description: 'Atomically update time ranges and/or remove existing links. Use changes with action update (at least one bound; omitted bound stays unchanged) or remove, or clear=true alone. Only updated clips are heard. Removing a link does not delete source or remote files.',
-    parameters: object({ changes: Type.Optional(many(object({ id, action: Type.String({ enum: ['update', 'remove'] }), ...range }))), clear: Type.Optional(Type.Boolean()) }),
-  }, {
-    name: 'audio_list', label: '当前音频关联',
-    description: 'List all audio links, time ranges and remaining decoded budget for this session. No playback or upload.',
-    parameters: object({}),
-  },
-];
-
 export default function main(pi) { registerAudio(pi); }
+
+function result(value, started) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const isError = value.success === false;
+  return {
+    content: [{ type: 'text', text }], isError,
+    structuredContent: {
+      output: text, truncated: false, exit_code: isError ? 1 : 0,
+      wall_time_seconds: Math.round((performance.now() - started) / 100) / 10,
+    },
+  };
+}
+
+function savedSequence(entries, initial) {
+  let sequence = initial;
+  for (const entry of entries) {
+    const msg = entry.message;
+    if (msg?.role !== 'toolResult') continue;
+    // Read only the sequence counter. Never restore file permissions or links
+    // from history, including sessions created with the pre-0.2 tools.
+    const value = msg.toolName === 'bash' ? msg.details?.audioSequence : undefined;
+    if (Number.isSafeInteger(value) && value <= 999_999_999_999) sequence = Math.max(sequence, value);
+    if (msg.toolName === 'audio_attach' && Array.isArray(msg.details?.attached)) {
+      for (const row of msg.details.attached) {
+        if (/^a[1-9]\d{0,11}$/.test(row?.id)) sequence = Math.max(sequence, Number(row.id.slice(1)));
+      }
+    }
+  }
+  return sequence;
+}
 
 export function registerAudio(pi, mock) {
   const root = join(getAgentDir(), 'cache', 'pi-codex-audio');
+  const calls = new Map();
   let session = new AudioSession(media);
   let owner, pruned;
+  let tail = Promise.resolve();
+
+  function finish(id) {
+    calls.get(id)?.release?.();
+    calls.delete(id);
+  }
+  function clearBatch() {
+    for (const id of calls.keys()) finish(id);
+    tail = Promise.resolve();
+    session.pending.clear();
+  }
   function reset(event, ctx) {
-    // Never let a stale ID in replayed text accidentally select a new recording.
-    let sequence = session.seq;
-    if (event?.type === 'session_start' || event?.type === 'session_tree') {
-      for (const entry of ctx.sessionManager.getEntries()) {
-        const m = entry.message;
-        if (m?.role !== 'toolResult' || m.toolName !== 'audio_attach' || !Array.isArray(m.details?.attached)) continue;
-        for (const row of m.details.attached) {
-          if (/^a[1-9]\d{0,11}$/.test(row?.id)) sequence = Math.max(sequence, Number(row.id.slice(1)));
-        }
-      }
-    }
-    session.close(); session = new AudioSession(media, sequence); owner = undefined;
+    const sequence = event?.type === 'session_start' || event?.type === 'session_tree'
+      ? savedSequence(ctx.sessionManager.getEntries(), session.seq) : session.seq;
+    session.close();
+    clearBatch();
+    session = new AudioSession(media, sequence);
+    owner = undefined;
   }
   for (const event of ['session_start', 'session_tree', 'session_shutdown', 'model_select']) pi.on(event, reset);
   pi.on('input', (event, ctx) => {
@@ -65,15 +68,82 @@ export function registerAudio(pi, mock) {
     }
     return { action: 'continue' };
   });
-  pi.on('before_agent_start', () => { session.pending.clear(); });
+  pi.on('before_agent_start', clearBatch);
   pi.on('message_end', ({ message }) => {
     if (message.role === 'assistant' && message.stopReason !== 'error') session.pending.clear();
   });
-  pi.on('agent_end', () => { session.pending.clear(); });
+  pi.on('agent_end', clearBatch);
+
+  // This event precedes tool_call hooks that add e.g. PATH exports. Keep the
+  // original model command for both parsing and provider-call correlation.
+  pi.on('tool_execution_start', event => {
+    if (event.toolName !== 'bash' || !isAudioCommand(event.args?.command)) return;
+    calls.set(event.toolCallId, { command: event.args.command, session, started: performance.now() });
+  });
   pi.on('tool_call', event => {
-    if (event.parentToolCallId && ['audio_attach', 'audio_edit'].includes(event.toolName)) {
-      return { block: true, reason: '请直接调用音频关联工具；嵌套工具没有独立的模型音频返回通道。' };
+    if (event.toolName !== 'bash') return;
+    const call = calls.get(event.toolCallId);
+    if (!call && !isAudioCommand(event.input.command)) return;
+    if (!call || event.parentToolCallId || call.session !== session || call.release) {
+      return { block: true, reason: '请在顶层 bash 中单独执行一条 audio 命令。' };
     }
+    // No custom Bash tool, installed executable, PATH entry or shell expansion.
+    // Let the host finish its normal preflight. Never upload if it blocks us.
+    event.input.command = ':';
+    const seconds = event.input.timeout;
+    if (Number.isFinite(seconds) && seconds > 0 && seconds <= 2147483) {
+      call.timeout = AbortSignal.timeout(Math.ceil(seconds * 1000));
+    }
+    // Parallel Bash calls may finish out of order. Serialize only our commands
+    // in preflight order, skipping calls that never reach tool_result.
+    call.previous = tail;
+    const done = new Promise(resolve => { call.release = resolve; });
+    tail = Promise.all([tail, done]).then(() => undefined);
+  });
+
+  pi.on('tool_result', async (event, ctx) => {
+    if (event.toolName !== 'bash') return;
+    const call = calls.get(event.toolCallId);
+    if (!call?.release || event.isError) return;
+    const signals = [ctx.signal, call.timeout, call.session.controller.signal].filter(Boolean);
+    const signal = AbortSignal.any(signals);
+    try {
+      await call.previous;
+      signal.throwIfAborted();
+      const { name, args, help } = parseCommand(call.command);
+      if (help) return result(help, call.started);
+      if (!supports(ctx.model, mock)) throw failure('UNSUPPORTED_MODEL', '音频仅支持官方 Codex 订阅的 GPT-6.3 Astra。');
+      let cache;
+      if (owner || name === 'attach' || name === 'edit') {
+        const auth = await identity(ctx, mock);
+        signal.throwIfAborted();
+        if (owner && owner !== auth.key) {
+          reset();
+          throw failure('AUDIO_ACCOUNT', '订阅账户已切换，旧关联已清空，请重新 @ 文件。');
+        }
+        owner = auth.key;
+        cache = new FileCache(root, new FileService(auth, mock?.fetch, pi.getSettings().httpProxy));
+        if (pruned !== owner) { await cache.prune(); pruned = owner; }
+      }
+      const data = await call.session.run({ name, args, cwd: ctx.cwd, signal,
+        callId: event.toolCallId, command: call.command, cache });
+      const response = result(data, call.started);
+      if (data.attached) response.details = { audioSequence: call.session.seq };
+      return response;
+    } catch (err) {
+      if (call.timeout?.aborted) err = failure('AUDIO_TIMEOUT', '音频操作超时。');
+      else if (signal.aborted && err?.code !== 'AUDIO_ACCOUNT') err = failure('AUDIO_CANCELLED', '音频操作已取消。');
+      return result(errorData(err), call.started);
+    } finally { call.release(); }
+  });
+  pi.on('tool_execution_end', event => {
+    if (event.toolName !== 'bash') return;
+    if (event.isError && calls.has(event.toolCallId)) {
+      for (const [id, pending] of session.pending) {
+        if (pending.call === event.toolCallId.split('|')[0]) session.pending.delete(id);
+      }
+    }
+    finish(event.toolCallId);
   });
   pi.on('before_provider_request', async ({ payload }, ctx) => {
     const current = session;
@@ -81,31 +151,4 @@ export function registerAudio(pi, mock) {
     const auth = await identity(ctx, mock).catch(() => null);
     return current.project(payload, current === session && auth?.key === owner && Boolean(owner));
   });
-  for (const tool of tools) {
-    pi.registerTool({ ...tool, executionMode: 'sequential',
-      async execute(callId, args, signal, _update, ctx) {
-        try {
-          const current = session;
-          if (!supports(ctx.model, mock)) throw failure('UNSUPPORTED_MODEL', '音频工具仅支持官方 Codex 订阅的 GPT-6.3 Astra。');
-          let cache;
-          if (owner || ['audio_attach', 'audio_edit'].includes(tool.name)) {
-            const auth = await identity(ctx, mock);
-            if (current !== session) throw failure('AUDIO_SESSION', '会话已切换。');
-            if (owner && owner !== auth.key) {
-              reset();
-              throw failure('AUDIO_ACCOUNT', '订阅账户已切换，旧关联已清空，请重新 @ 文件。');
-            }
-            owner = auth.key;
-            cache = new FileCache(root, new FileService(auth, mock?.fetch, pi.getSettings().httpProxy));
-            if (pruned !== owner) { await cache.prune(); pruned = owner; }
-          }
-          const result = await current.run({ name: tool.name, args, cwd: ctx.cwd, signal, callId, cache });
-          return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result, isError: !result.success };
-        } catch (err) {
-          const data = signal?.aborted ? errorData(failure('AUDIO_CANCELLED', '音频操作已取消。')) : errorData(err);
-          return { content: [{ type: 'text', text: JSON.stringify(data) }], details: data, isError: true };
-        }
-      },
-    });
-  }
 }
