@@ -1,6 +1,6 @@
 {
   "name": "pi-codex-audio",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Pi 的 Codex 订阅音频扩展：随包技能和虚拟 audio 命令，按需取片与文件引用",
   "license": "MIT",
   "type": "module",

@@ -52,7 +52,6 @@ export function registerAudio(pi, mock) {
   function clearBatch() {
     for (const id of calls.keys()) finish(id);
     tail = Promise.resolve();
-    session.pending.clear();
   }
   function reset(event, ctx) {
     const sequence = event?.type === 'session_start' || event?.type === 'session_tree'
@@ -70,9 +69,6 @@ export function registerAudio(pi, mock) {
     return { action: 'continue' };
   });
   pi.on('before_agent_start', clearBatch);
-  pi.on('message_end', ({ message }) => {
-    if (message.role === 'assistant' && message.stopReason !== 'error') session.pending.clear();
-  });
   pi.on('agent_end', clearBatch);
 
   // This event precedes tool_call hooks that add e.g. PATH exports. Keep the
@@ -142,17 +138,16 @@ export function registerAudio(pi, mock) {
   });
   pi.on('tool_execution_end', event => {
     if (event.toolName !== 'bash') return;
-    if (event.isError && calls.has(event.toolCallId)) {
-      for (const [id, pending] of session.pending) {
-        if (pending.call === event.toolCallId.split('|')[0]) session.pending.delete(id);
-      }
-    }
     finish(event.toolCallId);
   });
   pi.on('before_provider_request', async ({ payload }, ctx) => {
     const current = session;
-    if (!current.pending.size) return;
+    if (!current.slots.size) return;
     const auth = await identity(ctx, mock).catch(() => null);
-    return current.project(payload, current === session && auth?.key === owner && Boolean(owner));
+    if (current !== session) return;
+    const authorized = Boolean(owner && auth?.key === owner);
+    const projected = current.project(payload, authorized);
+    if (auth && !authorized) reset();
+    return projected;
   });
 }

@@ -4,11 +4,10 @@ import { failure } from './storage.js';
 // never evaluate model output, source a file or shell out to parse arguments.
 const usage = new Map([
   ['info', 'audio info FILE [FILE ...]  查看本地信息，不上传'],
-  ['attach', 'audio attach FILE [FILE ...] [--start SEC] [--end SEC]\naudio attach --json \'[{"path":"会议.wav","start":0,"end":60},{"id":"a1"}]\''],
+  ['attach', 'audio attach FILE [FILE ...] [--start SEC] [--end SEC]  关联后每次模型请求自动附带，直到解除关联\naudio attach --json \'[{"path":"会议.wav","start":0,"end":60},{"path":"片尾.wav","start":-15}]\''],
   ['list', 'audio list  查看本会话所有关联和剩余预算'],
   ['edit', 'audio edit ID [--start SEC] [--end SEC]\naudio edit --json \'[{"id":"a1","action":"update","end":15},{"id":"a2","action":"remove"}]\''],
   ['detach', 'audio detach ID [ID ...]  批量取消关联'],
-  ['replay', 'audio replay ID [ID ...]  重听已关联片段'],
   ['clear', 'audio clear  清空关联，不删除文件'],
 ]);
 
@@ -79,8 +78,7 @@ function item(row, index, edit) {
     }
     return { id: id(row.id, index), action: row.action, ...range };
   }
-  if (Object.hasOwn(row, 'id') && Object.keys(row).length === 1) return { id: id(row.id, index) };
-  if (Object.keys(row).some(k => !['path', 'start', 'end'].includes(k))) invalid('使用 path 和可选时间，或仅使用 id 重听。', index);
+  if (Object.keys(row).some(k => !['path', 'start', 'end'].includes(k))) invalid('关联只接受 path 和可选时间。已关联的片段会自动附带。', index);
   return { path: path(row.path, index), ...range };
 }
 
@@ -153,7 +151,6 @@ function parseAction(action, argv) {
     }
     case 'attach': return { name: 'attach', args: { items: rows(argv, false) } };
     case 'edit': return { name: 'edit', args: { changes: rows(argv, true) } };
-    case 'replay': return { name: 'attach', args: { items: batch(argv).map((arg, i) => ({ id: id(arg, i) })) } };
     case 'detach': return { name: 'edit', args: { changes: batch(argv).map((arg, i) => ({ id: id(arg, i), action: 'remove' })) } };
   }
 }

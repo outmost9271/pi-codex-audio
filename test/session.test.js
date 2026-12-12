@@ -18,7 +18,8 @@ function fixture() {
     if (state.failAt === uploads.length) throw failure('FILE_HTTP', '上游失败');
     return { id: 'file-remote' + uploads.length, reused: false };
   } };
-  const run = (name, args, signal) => s.run({ name, args, signal, cwd: '.', callId: 'call1|fc1', command: 'audio attach a.wav --end 900', cache });
+  const run = (name, args, signal, callId = 'call1|fc1', command = 'audio attach a.wav --end 900') =>
+    s.run({ name, args, signal, cwd: '.', callId, command, cache });
   return { s, uploads, state, run, add: (items, signal) => run('attach', { items }, signal),
     edit: changes => run('edit', { changes }), list: () => run('list', {}) };
 }
@@ -36,22 +37,22 @@ test('直接传中文路径与可选 @ 引用可混用，支持相对路径和�
   assert.ok(!JSON.stringify(result).includes('file-remote'));
 });
 
-test('无须预选，文件名中的点和 @ 按字面处理，重听和编辑保留原路径', async () => {
+test('无须预选，文件名中的点和 @ 按字面处理，编辑保留原路径', async () => {
   const { add, edit, list } = fixture();
   const paths = ['录音.wav.mp3', '@原始.wav', '原始.wav'];
   const result = await add(paths.map(path => ({ path, end: 1 })));
   assert.deepEqual(result.attached.map(row => row.path), paths);
-  await add([{ id: 'a1' }]);
+  await assert.rejects(add([{ id: 'a1' }]), { code: 'AUDIO_ATTACH' });
   await edit([update('a2', 2)]);
   assert.deepEqual((await list()).attachments.map(row => row.path), paths);
 });
 
-test('同文件不同区间独立；相同关联去重且重听不新增编号', async () => {
+test('同文件不同区间独立；重复关联相同范围不新增编号', async () => {
   const { add, list, uploads } = fixture();
   const r = await add([a, a, { ...a, start: 600 }]);
   assert.deepEqual(r.attached.map(x => x.id), ['a1', 'a2']);
   assert.equal(uploads.length, 2);
-  await add([{ id: 'a2' }, { id: 'a1' }]);
+  assert.deepEqual((await add([{ ...a, start: 600 }, a])).attached.map(x => x.id), ['a2', 'a1']);
   assert.deepEqual((await list()).budget.total_duration, 1200);
 });
 
@@ -115,17 +116,18 @@ test('上传中断、取消和文件变化不产生半成功状态', async () =>
   const { add, state, list, s } = fixture();
   state.failAt = 2;
   await assert.rejects(add([a, b]), { code: 'FILE_HTTP' });
-  assert.equal(s.pending.size, 0);
+  assert.equal(s.project({ model: MODEL, input: [] }, true), undefined);
   assert.equal((await list()).attachments.length, 0);
   state.cancel = new AbortController();
   await assert.rejects(add([b], state.cancel.signal), { name: 'AbortError' });
-  assert.equal(s.pending.size, 0);
+  assert.equal(s.slots.size, 0);
   state.cancel = null;
   assert.equal((await add([a])).attached[0].id, 'a1');
   state.hash = 'new';
-  await assert.rejects(add([{ id: 'a1' }]), { code: 'AUDIO_CHANGED' });
+  await assert.rejects(add([a]), { code: 'AUDIO_CHANGED' });
   s.close();
-  assert.equal(s.pending.size + s.paths.size + s.slots.size, 0);
+  assert.equal(s.paths.size + s.slots.size, 0);
+  assert.equal(s.project({ model: MODEL, input: [] }, true), undefined);
 });
 
 test('并发调用串行提交，避免各自通过最终超限', async () => {
@@ -135,26 +137,67 @@ test('并发调用串行提交，避免各自通过最终超限', async () => {
   assert.equal((await list()).budget.total_duration, 900);
 });
 
-test('仅投递给当前配对调用；身份切换、同编号历史、其它音频、工具参数和原始历史不受污染', async () => {
-  const { add, s } = fixture();
-  await add([a]);
-  const pair = () => [{ type: 'function_call', name: 'bash', call_id: 'call1', arguments: JSON.stringify({ command: 'audio attach a.wav --end 900' }) },
-    { type: 'function_call_output', call_id: 'call1', output: 'text' }];
-  const body = { model: MODEL, input: [...pair(), ...pair()] };
-  for (const wrong of [{ name: 'other' }, { arguments: '{}' }, { arguments: '{' }, { arguments: '{"command":"echo hi"}' }]) {
-    const input = pair(); Object.assign(input[0], wrong);
-    assert.ok(!JSON.stringify(s.project({ model: MODEL, input }, true)).includes('file-remote'));
-  }
+const pair = () => [{ type: 'function_call', name: 'bash', call_id: 'call1', arguments: JSON.stringify({ command: 'audio attach a.wav --end 900' }) },
+  { type: 'function_call_output', call_id: 'call1', output: 'text' }];
+const refs = body => (body?.input ?? []).flatMap(item => [item.content, item.output].flatMap(parts =>
+  Array.isArray(parts) ? parts.filter(part => part.type === 'input_audio').map(part => part.file_id) : []));
+
+test('每次请求从当前关联生成引用，重试、同编号历史和纯文字追问均不重复注入或上传', async () => {
+  const { add, s, uploads } = fixture();
+  await add([a, b]);
+  const body = { model: MODEL, input: [...pair(), ...pair(), { role: 'user', content: '再核实一下' }] };
   const copy = structuredClone(body);
   const changed = s.project(body, true);
-  assert.deepEqual(body, copy);
+  assert.deepEqual(refs(changed), ['file-remote1', 'file-remote2']);
   assert.equal(changed.input[1].output, 'text');
-  assert.equal(changed.input[3].output.at(-1).file_id, 'file-remote1');
-  assert.ok(!JSON.stringify(s.project(body, false)).includes('file-remote'));
-  body.input.unshift({ role: 'user', content: [{ type: 'input_audio', file_id: 'other' }] });
-  assert.ok(!JSON.stringify(s.project(body, true)).includes('file-remote'));
-  const unpaired = { model: MODEL, input: [pair()[1]] };
-  assert.deepEqual(s.project(unpaired, true), unpaired);
-  s.pending.clear();
+  assert.equal(changed.input[3].output.at(-1).file_id, 'file-remote2');
+  assert.deepEqual(s.project(body, true), changed);
+  assert.deepEqual(body, copy);
+  assert.equal(uploads.length, 2);
+});
+
+test('历史缺失或命令被替换时仍提供关联音频，不篡改无关工具输出', async () => {
+  const { add, s } = fixture();
+  await add([a]);
+  for (const wrong of [{ name: 'other' }, { arguments: '{}' }, { arguments: '{' }, { arguments: '{"command":"echo hi"}' }]) {
+    const input = pair(); Object.assign(input[0], wrong);
+    const projected = s.project({ model: MODEL, input }, true);
+    assert.deepEqual(projected.input.slice(0, 2), input);
+    assert.deepEqual(refs(projected), ['file-remote1']);
+  }
+  for (const input of [[], [pair()[1]], [{ role: 'user', content: '摘要' }]]) {
+    assert.deepEqual(refs(s.project({ model: MODEL, input }, true)), ['file-remote1']);
+  }
+});
+
+test('部分历史压缩、编辑、单段移除和清空后只附带当前版本', async () => {
+  const { add, s, run, edit, uploads } = fixture();
+  const body = { model: MODEL, input: pair() };
+  await add([a]);
+  await run('attach', { items: [b] }, undefined, 'call2', 'audio attach b.mp3 --end 450');
+  const mixed = s.project(body, true);
+  assert.equal(mixed.input[1].output.at(-1).file_id, 'file-remote1');
+  assert.deepEqual(refs(mixed), ['file-remote1', 'file-remote2']);
+  await run('edit', { changes: [update('a1', 600)] }, undefined, 'call3', 'audio edit a1 --end 600');
+  assert.deepEqual(refs(s.project(body, true)), ['file-remote3', 'file-remote2']);
+  await edit([remove('a1')]);
+  assert.deepEqual(refs(s.project(body, true)), ['file-remote2']);
+  await run('edit', { clear: true });
   assert.equal(s.project(body, true), undefined);
+  assert.equal(uploads.length, 3);
+});
+
+test('身份、模型、外部音频冲突不泄漏引用；已过期片段不阻断其它片段', async () => {
+  const { add, s } = fixture();
+  await add([a, b]);
+  for (const input of [pair(), []]) {
+    assert.deepEqual(refs(s.project({ model: MODEL, input }, false)), []);
+    assert.deepEqual(refs(s.project({ model: 'other', input }, true)), []);
+    const foreign = { role: 'user', content: [{ type: 'input_audio', file_id: 'other' }] };
+    assert.deepEqual(refs(s.project({ model: MODEL, input: [foreign, ...input] }, true)), ['other']);
+  }
+  s.slots.get('a1').expires = Date.now() - 1;
+  const projected = s.project({ model: MODEL, input: pair() }, true);
+  assert.deepEqual(refs(projected), ['file-remote2']);
+  assert.match(JSON.stringify(projected), /a1 音频引用已过期/);
 });

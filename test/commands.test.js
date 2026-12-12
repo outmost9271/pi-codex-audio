@@ -16,18 +16,20 @@ test('仅识别单独位于命令开头的 audio，不抢占其它程序、输�
 });
 
 test('帮助覆盖全部子命令；列表、清空不接收额外参数', () => {
-  for (const action of ['info', 'attach', 'list', 'edit', 'replay', 'detach', 'clear']) {
+  assert.doesNotMatch(parseCommand('audio --help').help, /replay/);
+  assert.match(parseCommand('audio attach --help').help, /每次模型请求/);
+  for (const action of ['info', 'attach', 'list', 'edit', 'detach', 'clear']) {
     const match = new RegExp('audio ' + action);
     assert.match(parseCommand('audio --help').help, match);
     assert.match(parseCommand(`audio ${action} --help`).help, match);
   }
   assert.deepEqual(parseCommand('audio list'), { name: 'list', args: {}, format: 'text' });
   assert.deepEqual(parseCommand('audio clear'), { name: 'edit', args: { clear: true }, format: 'text' });
-  ['audio clear a1', 'audio list --all', 'audio upload x', 'audio --help x'].forEach(invalid);
+  ['audio clear a1', 'audio list --all', 'audio upload x', 'audio --help x', 'audio replay a1', 'audio replay --help'].forEach(invalid);
 });
 
 test('文本为默认输出，格式选项独立于批量输入并尊重文件名分隔符', () => {
-  for (const command of ['info a.wav', 'list', 'clear', 'attach a.wav', 'replay a1', 'edit a1 --end 1', 'detach a1',
+  for (const command of ['info a.wav', 'list', 'clear', 'attach a.wav', 'edit a1 --end 1', 'detach a1',
     `attach --json '[{"path":"a --format json.wav"}]'`, `edit --json '[{"id":"a1","action":"remove"}]'`]) {
     const parsed = parseCommand(`audio ${command}`);
     assert.equal(parsed.format, 'text');
@@ -56,11 +58,10 @@ test('路径按字面解析：中文、空格、转义、单引号、带减号�
   assert.deepEqual(args('audio attach a.wav --start -60'), { items: [{ path: 'a.wav', start: -60 }] });
 });
 
-test('批量重听、编辑、移除和混合 JSON 不损失参数', () => {
-  assert.deepEqual(args('audio replay a2 a1'), { items: [{ id: 'a2' }, { id: 'a1' }] });
+test('批量关联、编辑和移除不损失参数', () => {
   assert.deepEqual(args('audio detach a2 a1'), { changes: [{ id: 'a2', action: 'remove' }, { id: 'a1', action: 'remove' }] });
   assert.deepEqual(args('audio edit a1 --start 0'), { changes: [{ id: 'a1', action: 'update', start: 0 }] });
-  const items = [{ path: '会议 录音.mp3', start: 10, end: 20 }, { id: 'a1' }];
+  const items = [{ path: '会议 录音.mp3', start: 10, end: 20 }, { path: 'b.wav', start: -15 }];
   assert.deepEqual(args(`audio attach --json '${JSON.stringify(items, null, 2)}'`), { items });
   const changes = [{ id: 'a1', action: 'update', end: 0.8 }, { id: 'a2', action: 'remove' }];
   assert.deepEqual(args(`audio edit --json '${JSON.stringify(changes)}'`), { changes });
@@ -79,7 +80,7 @@ test('虚拟命令补全原生工具撤除后的参数校验，错误携带项�
     'attach --json \'[]\'', 'edit a1', 'edit a0 --end 1', 'replay', 'detach a', 'detach a01', 'edit a1 a2 --end 1',
     'info ' + 'a.wav '.repeat(129), 'attach --json \'[{"id":"a1"}]\' extra']) invalid('audio ' + syntax);
   for (const entry of [null, 1, 'x', [], {}, { path: 3 }, { path: 'x', start: null }, { path: 'x', end: '4' },
-    { id: 'a1', start: 0 }, { id: 'a1', path: 'x' }, { path: 'x', pipe: 'y' }, { path: '' }]) {
+    { id: 'a1' }, { id: 'a1', start: 0 }, { id: 'a1', path: 'x' }, { path: 'x', pipe: 'y' }, { path: '' }]) {
     assert.throws(() => parseCommand(`audio attach --json '${JSON.stringify([{ path: 'a.wav' }, entry])}'`),
       err => err.code === 'AUDIO_USAGE' && err.extra.item_index === 1);
   }
