@@ -1,0 +1,364 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { access, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve, sep } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
+
+const bin = process.env.PI_BIN;
+const extension = process.env.PI_AUDIO_EXT
+  ? resolve(process.env.PI_AUDIO_EXT)
+  : fileURLToPath(new URL("../src/index.js", import.meta.url));
+const options = { skip: !bin && "未设置 PI_BIN", timeout: 60_000 };
+const model = "gpt-6.3-astra";
+const toolNames = ["audio_attach", "audio_edit", "audio_info", "audio_list"];
+
+// 仅将方法、原始 URL 和请求体交给固定的回环地址；不转发认证头，也不跟随重定向。
+function entry(origin) {
+  return `import { registerAudio } from ${JSON.stringify(extension)};
+const testOrigin = ${JSON.stringify(origin)};
+async function mockFetch(input, init) {
+  const request = new Request(input, init);
+  return fetch(testOrigin + "/mock-files", {
+    method: "POST", redirect: "error", signal: request.signal,
+    headers: { "x-mock-method": request.method, "x-mock-url": request.url },
+    body: await request.arrayBuffer(),
+  });
+}
+export default pi => registerAudio(pi, { testOrigin, fetch: mockFetch });
+`;
+}
+
+function fileApi(files, headers, body, res) {
+  const api = "https://chatgpt.com/backend-api/files";
+  const method = headers["x-mock-method"];
+  const url = headers["x-mock-url"];
+  const json = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+  if (method === "POST" && url === api) {
+    const id = `file-test${123 + files.size}`;
+    const signed = new URL(`https://unit.oaiusercontent.com/签名?sig=${id}`).href;
+    const { file_size, use_case } = JSON.parse(body);
+    assert.equal(use_case, "codex");
+    files.set(id, { signed, state: "created", size: file_size });
+    return json({ file_id: id, upload_url: signed });
+  }
+  for (const [id, file] of files) {
+    if (method === "PUT" && url === file.signed) {
+      assert.equal(file.state, "created");
+      assert.ok(body.length, `${id} 上传内容为空`);
+      assert.equal(body.length, file.size, `${id} 与创建时声明的大小不符`);
+      file.bytes = body;
+      file.state = "stored";
+      return res.writeHead(201).end();
+    }
+    if (method === "POST" && url === `${api}/${id}/uploaded`) {
+      assert.equal(file.state, "stored");
+      file.state = "uploaded";
+      return json({ status: "success" });
+    }
+    if (method === "GET" && url === `${api}/${id}`) {
+      assert.ok(["uploaded", "ready"].includes(file.state));
+      file.state = "ready";
+      return json({ state: "ready", id, expiration_time: new Date(Date.now() + 3_600_000).toISOString() });
+    }
+  }
+  assert.fail(`文件 API 未预期的请求：${method} ${url}`);
+}
+
+function ffmpeg(cwd, args, input) {
+  return execFileSync("ffmpeg", ["-nostdin", "-v", "error", ...args], {
+    cwd, env: { PATH: process.env.PATH, HOME: cwd }, input, timeout: 10_000,
+  });
+}
+
+// a 的前后半段音高不同，能区分正确截取和仅按时长截取文件开头。
+function synthesize(cwd) {
+  ffmpeg(cwd, [
+    "-f", "lavfi", "-i", "aevalsrc=0.15*sin(2*PI*(440+220*gte(t\\,0.5))*t):s=24000:d=1",
+    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=24000:duration=0.75",
+    "-map", "0:a", "a.wav", "-map", "1:a", "b.wav",
+  ]);
+}
+
+function checkClip(cwd, bytes, [seconds, hz]) {
+  const pcm = ffmpeg(cwd, ["-protocol_whitelist", "pipe", "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"], bytes);
+  const duration = pcm.length / 32000;
+  assert.ok(Math.abs(duration - seconds) < 0.045, `上传时长 ${duration}s，预期 ${seconds}s`);
+  let cycles = 0;
+  for (let i = 2; i < pcm.length; i += 2) {
+    if (pcm.readInt16LE(i - 2) <= 0 && pcm.readInt16LE(i) > 0) cycles++;
+  }
+  assert.ok(Math.abs(cycles / duration - hz) < 25, `上传频率 ${cycles / duration}Hz，预期 ${hz}Hz`);
+}
+
+function reply(n, call) {
+  const response = { id: `resp_${n}`, model };
+  const item = call
+    ? { type: "function_call", id: `fc_${n}`, call_id: call.id, name: call.name, arguments: JSON.stringify(call.args), status: "completed" }
+    : { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "完成", annotations: [] }] };
+  return [
+    { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", arguments: "", content: [] } },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { ...response, status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+  ].map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+}
+
+function noBase64(text, where) {
+  // 不把疑似音频作为断言的 actual 值打印到测试日志。
+  assert.ok(!/data:audio\/|;base64,|[A-Za-z0-9+/_-]{256}/i.test(text), `${where} 含有疑似 Base64 音频`);
+}
+
+function checkRequest(cwd, files, raw, previous) {
+  noBase64(raw, "推理请求");
+  let count = 0;
+  const request = JSON.parse(raw, (_, value) => {
+    // 也统计历史工具结果和用户消息，捕获错位和重复注入。
+    if (value?.type === "input_audio") count++;
+    return value;
+  });
+  assert.equal(request.model, model);
+  assert.equal(request.stream, true);
+  const declarations = [...(request.tools ?? []), ...request.input.filter(i => i.type === "additional_tools").flatMap(i => i.tools)];
+  assert.deepEqual(declarations.filter(t => t.type === "function").map(t => t.name).sort(), toolNames);
+
+  const expected = previous?.clips ?? [];
+  assert.equal(count, expected.length, `${previous?.name ?? "用户提示"} 后的音频块数`);
+  if (!previous) return;
+  const outputs = request.input.filter(i => i.type === "function_call_output" && i.call_id === previous.id);
+  assert.equal(outputs.length, 1, `缺少或重复的 ${previous.id} 工具输出`);
+  const { output } = outputs[0];
+  const audio = Array.isArray(output) ? output.filter(p => p.type === "input_audio") : [];
+  assert.equal(audio.length, expected.length, `音频必须在 ${previous.id} 的输出内`);
+  const ids = audio.map(part => {
+    assert.ok(!("data" in part) && !("input_audio" in part), "应直接引用文件，不应嵌入音频数据");
+    assert.match(part.file_id, /^file-test\d+$/);
+    return part.file_id;
+  });
+  assert.equal(new Set(ids).size, expected.length, "不同片段不应共用文件编号");
+  for (const [i, id] of ids.entries()) {
+    const file = files.get(id);
+    assert.equal(file?.state, "ready", `引用的 file_id 未就绪：${id}`);
+    checkClip(cwd, file.bytes, expected[i]);
+  }
+}
+
+// RPC 只能按 LF 分帧，JSON 字符串内的 U+2028/U+2029 也是合法内容。
+async function* records(stdout) {
+  let rest = "";
+  for await (const chunk of stdout.setEncoding("utf8")) {
+    const lines = (rest + chunk).split("\n");
+    rest = lines.pop();
+    for (const line of lines) {
+      noBase64(line, "RPC");
+      assert.doesNotMatch(line, /file-test\d+|unit\.oaiusercontent\.com/, "RPC 不应公开远程文件编号或签名 URL");
+      const e = JSON.parse(line);
+      assert.notEqual(e.type, "extension_error", e.error);
+      if (e.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(e.method)) {
+        assert.fail(`未预期的交互：${e.method}`);
+      }
+      yield e;
+    }
+  }
+  assert.ok(!rest, "RPC 末行不完整");
+}
+
+function checkTools(events, calls) {
+  const starts = events.filter(e => e.type === "tool_execution_start");
+  assert.deepEqual(starts.map(e => [e.toolName, e.args]), calls.map(c => [c.name, c.args]));
+  const results = events.filter(e => e.type === "tool_execution_end");
+  assert.deepEqual(results.map(e => e.toolName), calls.map(c => c.name));
+  return results.map((e, i) => {
+    const call = calls[i];
+    assert.equal(e.toolCallId.split("|")[0], call.id);
+    assert.equal(typeof e.durationMs, "number", `${call.name} 未实际执行`);
+    const { content } = e.result;
+    assert.deepEqual(content.map(p => p.type), ["text"]);
+    const text = content[0].text;
+    assert.equal(e.isError, Boolean(call.error), `${call.name}: ${text}`);
+    const result = JSON.parse(text);
+    assert.equal(result.success, !e.isError, `${call.name} 的 JSON 与 RPC 状态不一致`);
+    if (call.error) {
+      const errors = result.files ?? [result];
+      assert.equal(errors.length, call.args.files?.length ?? 1);
+      for (const item of errors) assert.equal(item.error, call.error, text);
+    }
+    return result;
+  });
+}
+
+async function run(t, exercise) {
+  await access(extension);
+  const root = await mkdtemp(join(tmpdir(), "pi-audio-"));
+  const agent = join(root, "agent");
+  const cwd = join(root, "work");
+  const sessions = join(agent, "sessions");
+  const files = new Map();
+  let script = [], step = 0, serial = 0, failure;
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      assert.equal(req.method, "POST");
+      if (req.url === "/mock-files") return fileApi(files, req.headers, body, res);
+      assert.equal(req.url, "/codex/responses");
+      assert.ok(step <= script.length, "额外的推理请求");
+      const raw = req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(body) : body;
+      checkRequest(cwd, files, raw.toString(), script[step - 1]);
+      res.writeHead(200, { "content-type": "text/event-stream" }).end(reply(++serial, script[step++]));
+    } catch (err) {
+      failure ??= err;
+      res.writeHead(400).end("fixture mismatch");
+    }
+  });
+  let child, closed;
+  t.after(async () => {
+    if (child && child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
+    await closed;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  await mkdir(cwd);
+  await mkdir(sessions, { recursive: true });
+  synthesize(cwd);
+  const claims = { "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } };
+  const token = `e30.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.fixture`;
+  const json = (name, data) => writeFile(join(agent, name), JSON.stringify(data));
+  await json("auth.json", { "openai-codex": { type: "oauth", access: token, refresh: "fixture", expires: Date.now() + 3_600_000 } });
+  await json("models.json", { providers: { "openai-codex": { baseUrl: origin } } });
+  await json("settings.json", { transport: "sse", retry: { enabled: false }, cacheWarming: "off", compaction: { enabled: false } });
+  const loader = join(root, "entry.js");
+  await writeFile(loader, entry(origin));
+  child = spawn(bin.includes(sep) ? resolve(bin) : bin, [
+    "--mode", "rpc", "--agent-dir", agent, "--session-dir", sessions, "--offline", "--no-approve",
+    "--no-extensions", "--no-builtin-tools", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-themes",
+    "--model", `openai-codex/${model}`, "-e", loader,
+  ], { cwd, timeout: 45_000, killSignal: "SIGKILL", env: {
+    HOME: root, TMPDIR: root, PATH: process.env.PATH, NO_PROXY: "127.0.0.1",
+    HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1",
+  } });
+  closed = new Promise(resolve => child.once("close", resolve));
+  let stderr = "", rpcId = 0;
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  child.stdin.on("error", err => { failure ??= err; });
+  await once(child, "spawn");
+  const stream = records(child.stdout);
+  async function rpc(type, message) {
+    const id = String(++rpcId);
+    const events = [];
+    child.stdin.write(JSON.stringify({ id, type, message }) + "\n");
+    let response, settled = type !== "prompt";
+    while (!response || !settled) {
+      const { done, value: e } = await stream.next();
+      if (failure) throw failure;
+      assert.ok(!done, `等待 ${type} 时 Pi 退出：${stderr}`);
+      if (e.type === "response") {
+        assert.equal(e.id, id);
+        assert.equal(e.command, type);
+        assert.equal(e.success, true, e.error);
+        if (type === "prompt") assert.equal(e.data.disposition, "started");
+        response = e;
+      } else if (e.type === "agent_settled") {
+        assert.equal(e.aborted, false);
+        settled = true;
+      } else events.push(e);
+    }
+    return type === "prompt" ? events : response.data;
+  }
+
+  const state = await rpc("get_state");
+  assert.equal(state.model.provider, "openai-codex");
+  assert.equal(state.model.id, model);
+  assert.equal(state.model.baseUrl, origin);
+  const history = [];
+  async function prompt(message, ...calls) {
+    script = calls.map((c, i) => ({ ...c, id: `call_${serial + i + 1}` }));
+    step = 0;
+    const events = await rpc("prompt", message);
+    const last = events.findLast(e => e.type === "message_end" && e.message.role === "assistant")?.message;
+    assert.equal(last?.stopReason, "stop", last?.errorMessage ?? stderr);
+    assert.equal(step, calls.length + 1, `推理请求数：${message}`);
+    history.push(...calls.map(c => c.name));
+    return checkTools(events, script);
+  }
+  await exercise({ prompt, files, cwd });
+  const names = messages => messages.filter(m => m?.role === "toolResult").map(m => m.toolName);
+  assert.deepEqual(names((await rpc("get_messages")).messages), history);
+  child.stdin.end();
+  for await (const event of stream) assert.notEqual(event.type, "tool_execution_start");
+  const code = await closed;
+  noBase64(stderr, "Pi 诊断输出");
+  assert.equal(code, 0, stderr);
+  assert.doesNotMatch(stderr, /extension_error/);
+  if (failure) throw failure;
+  assert.ok(resolve(state.sessionFile).startsWith(sessions + sep));
+  const stored = await readFile(state.sessionFile, "utf8");
+  noBase64(stored, "会话 JSONL");
+  assert.doesNotMatch(stored, /file-test\d+|unit\.oaiusercontent\.com/, "远程文件编号或签名 URL 写入会话");
+  assert.deepEqual(names(stored.trim().split("\n").map(line => JSON.parse(line).message)), history);
+}
+
+function ranges(rows) {
+  return rows.map(({ id, path, start, end, duration }) => [id, path, start, end, duration]);
+}
+
+const info = { name: "audio_info", args: { files: ["a.wav", "b.wav"] } };
+const list = { name: "audio_list", args: {} };
+const attach = (items, clips) => ({ name: "audio_attach", args: { items }, clips });
+const edit = (args, clips) => ({ name: "audio_edit", args, clips });
+const fails = (call, error) => ({ ...call, error });
+
+test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听", options, t => run(t, async ({ prompt, files }) => {
+  const [metadata, attached, before] = await prompt("听 @a.wav 和 @b.wav", info,
+    attach([{ path: "a.wav", start: 0, end: 0.4 }, { path: "b.wav" }], [[0.4, 440], [0.75, 880]]), list);
+  assert.deepEqual(metadata.files.map(f => [f.path, f.duration]), [["a.wav", 1], ["b.wav", 0.75]]);
+  const original = [["a1", "a.wav", 0, 0.4, 0.4], ["a2", "b.wav", 0, 0.75, 0.75]];
+  assert.deepEqual(ranges(attached.attached), original);
+  assert.deepEqual(ranges(before.attachments), original);
+  assert.equal(files.size, 2);
+  await prompt("只用文字概括刚才听到的内容");
+
+  const [, unchanged] = await prompt("同时撤销第二段并修改第一段", fails(edit({ changes: [
+    { id: "a2", action: "remove" }, { id: "a1", action: "update", start: 0.5 },
+  ] }), "AUDIO_RANGE"), list);
+  assert.deepEqual(ranges(unchanged.attachments), original, "编辑失败应回滚整批变更");
+  assert.equal(files.size, 2);
+
+  const [changed, after] = await prompt("把第一段缩短，撤销第二段", edit({ changes: [
+    { id: "a1", action: "update", end: 0.3 }, { id: "a2", action: "remove" },
+  ] }, [[0.3, 440]]), list);
+  assert.deepEqual(changed.removed, ["a2"]);
+  assert.deepEqual(ranges(after.attachments), [["a1", "a.wav", 0, 0.3, 0.3]]);
+  await prompt("仅用文字说明变化");
+  await prompt("尝试重听已撤销的片段", fails(attach([{ id: "a2" }]), "AUDIO_UNKNOWN_ID"));
+  await prompt("重听刚才更新的片段", attach([{ id: "a1" }], [[0.3, 440]]));
+  assert.equal(files.size, 3, "重听应复用已就绪的更新片段");
+  await prompt("只回答文字");
+  const [cleared, empty] = await prompt("清空全部关联", edit({ clear: true }), list);
+  assert.deepEqual(cleared.removed, ["a1"]);
+  assert.deepEqual(empty.attachments, []);
+  await prompt("尝试重听清空前的片段", fails(attach([{ id: "a1" }]), "AUDIO_UNKNOWN_ID"));
+}));
+
+test("Pi：裸文件名不授权读取，反向区间失败，非零起点取到正确片段", options, t => run(t, async ({ prompt, files, cwd }) => {
+  const paths = ["a.wav", "b.wav"].map(name => join(cwd, name));
+  for (const path of paths) await utimes(path, 1, new Date());
+  const [, , empty] = await prompt("听 a.wav 和 b.wav", fails(info, "AUDIO_NOT_SELECTED"),
+    fails(attach([{ path: "a.wav" }]), "AUDIO_NOT_SELECTED"), list);
+  assert.deepEqual(empty.attachments, []);
+  for (const path of paths) assert.equal((await stat(path)).atimeMs, 1000, `裸文件名触发读取：${path}`);
+  assert.equal(files.size, 0);
+  await prompt("听 @a.wav", fails(attach([{ path: "a.wav", start: 0.6, end: 0.2 }]), "AUDIO_RANGE"));
+  assert.equal(files.size, 0);
+  await prompt("听 @a.wav", attach([{ path: "a.wav", start: 0.6, end: 0.9 }], [[0.3, 660]]));
+  await prompt("只用文字回答");
+}));

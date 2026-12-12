@@ -1,0 +1,13 @@
+{
+  "name": "pi-codex-audio",
+  "version": "0.1.0",
+  "description": "Pi 的 Codex 订阅音频工具：按需取片、批量关联和原生文件引用",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["pi-package", "codex", "audio"],
+  "repository": { "type": "git", "url": "git+https://github.com/outmost9271/pi-codex-audio.git" },
+  "pi": { "extensions": ["./src/index.js"] },
+  "engines": { "node": ">=22" },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*", "typebox": "*" },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
