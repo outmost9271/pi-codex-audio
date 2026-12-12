@@ -12,7 +12,6 @@ function fixture() {
       sha256: `${file}:${start}/${end}`, samples: Math.round((end - start) * 24000) + state.extra }),
   };
   const s = new AudioSession(media);
-  s.select('听 @a.wav、@b.mp3 和 @"子目录/音 乐.ogg"。', '.');
   const cache = { get: async (clip, signal) => {
     uploads.push(clip.sha256);
     if (state.cancel) state.cancel.abort();
@@ -28,25 +27,23 @@ const b = { path: 'b.mp3', end: 450 };
 const update = (id, end) => ({ id, action: 'update', end });
 const remove = id => ({ id, action: 'remove' });
 
-test('只接受明确提及，支持中文路径、引号、相对路径和负起点', async () => {
+test('直接传中文路径与可选 @ 引用可混用，支持相对路径和负起点', async () => {
   const { s, add } = fixture();
-  s.select('nobody@mail.wav，不是 @folder/secret.json 或不完整后缀 @a.wav.txt', '.');
-  for (const path of ['mail.wav', 'folder/secret.json', 'other.wav', 'folder/other.wav']) {
-    await assert.rejects(add([{ path, end: 10 }]), { code: 'AUDIO_NOT_SELECTED' });
-  }
+  s.select('听 @a.wav', '.');
   const result = await add([{ path: '子目录/音 乐.ogg', start: -0.5 }, { path: '@./a.wav', end: 30 }]);
+  assert.deepEqual(result.attached.map(r => r.path), ['子目录/音 乐.ogg', 'a.wav']);
   assert.deepEqual(result.attached.map(r => [r.start, r.end]), [[3999.5, 4000], [0, 30]]);
   assert.ok(!JSON.stringify(result).includes('file-remote'));
 });
 
-test('文件名中的点和 @ 属于文件名，不向相似前缀授予读取权限', async () => {
-  const { s, add } = fixture();
-  s.select('听 @录音.wav.mp3、@"@原始.wav" 和 @绝密.wav.txt', '.');
-  for (const path of ['录音.wav', '原始.wav', '绝密.wav']) {
-    await assert.rejects(add([{ path, end: 1 }]), { code: 'AUDIO_NOT_SELECTED' });
-  }
-  const result = await add([{ path: '录音.wav.mp3', end: 1 }, { path: '@原始.wav', end: 1 }]);
-  assert.deepEqual(result.attached.map(row => row.path), ['录音.wav.mp3', '@原始.wav']);
+test('无须预选，文件名中的点和 @ 按字面处理，重听和编辑保留原路径', async () => {
+  const { add, edit, list } = fixture();
+  const paths = ['录音.wav.mp3', '@原始.wav', '原始.wav'];
+  const result = await add(paths.map(path => ({ path, end: 1 })));
+  assert.deepEqual(result.attached.map(row => row.path), paths);
+  await add([{ id: 'a1' }]);
+  await edit([update('a2', 2)]);
+  assert.deepEqual((await list()).attachments.map(row => row.path), paths);
 });
 
 test('同文件不同区间独立；相同关联去重且重听不新增编号', async () => {

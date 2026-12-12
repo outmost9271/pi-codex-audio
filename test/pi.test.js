@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
@@ -206,6 +206,11 @@ function checkTools(events, calls) {
     if (call.output) { assert.match(text, call.output); return text; }
     assert.equal(e.result.structuredContent?.output, text);
     assert.equal(e.result.structuredContent?.exit_code, e.isError ? 1 : 0);
+    if (call.text) {
+      assert.match(text, call.text);
+      assert.doesNotMatch(text, /^\s*\{/);
+      return text;
+    }
     const result = JSON.parse(text);
     assert.equal(result.success, !e.isError, `${call.name} 的 JSON 与 RPC 状态不一致`);
     if (call.error) {
@@ -340,11 +345,29 @@ function ranges(rows) {
 }
 
 const cmd = (command, clips) => ({ name: 'bash', args: { command }, clips });
-const info = { ...cmd('audio info a.wav b.wav'), files: 2 };
-const list = cmd('audio list');
-const attach = (items, clips) => cmd(`audio attach --json '${JSON.stringify(items)}'`, clips);
-const edit = (args, clips) => cmd(args.clear ? 'audio clear' : `audio edit --json '${JSON.stringify(args.changes)}'`, clips);
+const plain = (command, text, clips) => ({ ...cmd(command, clips), text });
+const jsonCmd = (command, clips) => cmd(`${command} --format json`, clips);
+const info = { ...jsonCmd('audio info a.wav b.wav'), files: 2 };
+const list = jsonCmd('audio list');
+const attach = (items, clips) => jsonCmd(`audio attach --json '${JSON.stringify(items)}'`, clips);
+const edit = (args, clips) => jsonCmd(args.clear ? 'audio clear' : `audio edit --json '${JSON.stringify(args.changes)}'`, clips);
 const fails = (call, error) => ({ ...call, error });
+
+test('Pi：默认输出逐项文本，批量输入、音频注入和 JSON 输出相互独立', options, t => run(t, async ({ prompt, files }) => {
+  await prompt('查看录音', plain('audio list', /^当前没有关联的音频。\n合计 0 秒/),
+    fails(plain('audio info a.wav missing.wav', /^a\.wav：1 秒.*wav\/pcm_s16le.*\nmissing\.wav：\[INVALID_PATH\]/), true));
+  assert.equal(files.size, 0);
+  await prompt('听两段', plain(`audio attach --json '[{"path":"a.wav","end":0.2},{"path":"b.wav"}]'`,
+    /^已附加 a1 .*a\.wav .*0–0\.2 秒.*\n已附加 a2 .*b\.wav .*\n合计 0\.95 秒.*剩余约/, [[0.2, 440], [0.75, 880]]));
+  const [, state] = await prompt('查询两种格式', [plain('audio list', /^a1 .*\na2 .*\n合计/), cmd('audio list --json')]);
+  assert.equal(state.attachments.length, 2);
+  await prompt('重听和修改', plain('audio replay a1', /已附加 a1 .*复用缓存/, [[0.2, 440]]),
+    plain(`audio edit --json '[{"id":"a1","action":"update","end":0.3},{"id":"a2","action":"remove"}]'`,
+      /^已更新 a1 .*0–0\.3 秒.*\n已解除关联：a2/, [[0.3, 440]]));
+  await prompt('检查错误', fails(plain('audio edit a1 --end 5', /^\[AUDIO_RANGE\] 第 1 项：.*时长 1 秒/), true),
+    fails(cmd('audio edit a1 --format=json'), 'AUDIO_USAGE'), fails(cmd('audio replay a2 --json'), 'AUDIO_UNKNOWN_ID'));
+  await prompt('清理', plain('audio detach a1', /^已解除关联：a1\n合计 0 秒/), plain('audio clear', /^当前没有关联的音频/));
+}));
 
 test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听", options, t => run(t, async ({ prompt, files }) => {
   const [metadata, attached, before] = await prompt("听 @a.wav 和 @b.wav", info,
@@ -369,7 +392,7 @@ test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听
   assert.deepEqual(ranges(after.attachments), [["a1", "a.wav", 0, 0.3, 0.3]]);
   await prompt("仅用文字说明变化");
   await prompt("尝试重听已撤销的片段", fails(attach([{ id: "a2" }]), "AUDIO_UNKNOWN_ID"));
-  await prompt("重听刚才更新的片段", cmd('audio replay a1', [[0.3, 440]]));
+  await prompt("重听刚才更新的片段", jsonCmd('audio replay a1', [[0.3, 440]]));
   assert.equal(files.size, 3, "重听应复用已就绪的更新片段");
   await prompt("只回答文字");
   const [cleared, empty] = await prompt("清空全部关联", edit({ clear: true }), list);
@@ -378,33 +401,30 @@ test("Pi：多段上传、按调用注入一次、编辑撤销和按编号重听
   await prompt("尝试重听清空前的片段", fails(attach([{ id: "a1" }]), "AUDIO_UNKNOWN_ID"));
 }));
 
-test("Pi：裸文件名不授权读取，反向区间失败，非零起点取到正确片段", options, t => run(t, async ({ prompt, files, cwd }) => {
-  const paths = ["a.wav", "b.wav"].map(name => join(cwd, name));
-  for (const path of paths) await utimes(path, 1, new Date());
-  const [, , empty] = await prompt("听 a.wav 和 b.wav", fails(info, "AUDIO_NOT_SELECTED"),
-    fails(attach([{ path: "a.wav" }]), "AUDIO_NOT_SELECTED"), list);
+test("Pi：无需 @ 即可查询和听取，反向区间失败，非零起点取到正确片段", options, t => run(t, async ({ prompt, files }) => {
+  const [metadata, empty] = await prompt("检查目录里的两份录音", info, list);
+  assert.deepEqual(metadata.files.map(f => f.path), ["a.wav", "b.wav"]);
   assert.deepEqual(empty.attachments, []);
-  for (const path of paths) assert.equal((await stat(path)).atimeMs, 1000, `裸文件名触发读取：${path}`);
   assert.equal(files.size, 0);
-  await prompt("听 @a.wav", fails(attach([{ path: "a.wav", start: 0.6, end: 0.2 }]), "AUDIO_RANGE"));
+  await prompt("听 a.wav", fails(attach([{ path: "a.wav", start: 0.6, end: 0.2 }]), "AUDIO_RANGE"));
   assert.equal(files.size, 0);
-  await prompt("听 @a.wav", cmd('audio attach a.wav --start 0.6 --end 0.9', [[0.3, 660]]));
+  await prompt("听 a.wav", plain('audio attach a.wav --start 0.6 --end 0.9', /已附加 a1 .*0\.6–0\.9 秒/, [[0.3, 660]]));
   await prompt("只用文字回答");
-  await prompt('改范围', cmd('audio edit a1 --start 0 --end 0.2', [[0.2, 440]]));
-  await prompt('取消', cmd('audio detach a1'), list);
+  await prompt('改范围', plain('audio edit a1 --start 0 --end 0.2', /已更新 a1/, [[0.2, 440]]));
+  await prompt('取消', jsonCmd('audio detach a1'), list);
 }));
 
 test('Pi：同轮不同调用按顺序提交，音频编号各归其主，普通命令保持原样', options, t => run(t, async ({ prompt, files }) => {
   const [first, , second, after] = await prompt('听 @a.wav 和 @b.wav', [
-    cmd('audio attach a.wav --end 0.2', [[0.2, 440]]),
+    jsonCmd('audio attach a.wav --end 0.2', [[0.2, 440]]),
     { ...cmd('printf ordinary'), output: /^ordinary$/ },
-    cmd('audio attach b.wav', [[0.75, 880]]), list,
+    jsonCmd('audio attach b.wav', [[0.75, 880]]), list,
   ]);
   assert.equal(first.attached[0].id, 'a1');
   assert.equal(second.attached[0].id, 'a2');
   assert.equal(after.attachments.length, 2);
-  await prompt('倒序听', cmd('audio replay a2 a1', [[0.75, 880], [0.2, 440]]));
-  const [, empty] = await prompt('取消全部关联', [cmd('audio detach a1 a2'), list]);
+  await prompt('倒序听', plain('audio replay a2 a1', /^已附加 a2 .*\n已附加 a1 /, [[0.75, 880], [0.2, 440]]));
+  const [, empty] = await prompt('取消全部关联', [plain('audio detach a1 a2', /已解除关联：a1、a2/), list]);
   assert.equal(empty.attachments.length, 0);
   assert.equal(files.size, 2);
 }));
@@ -415,8 +435,8 @@ test('Pi：只接管独立虚拟命令，普通 Bash、技能、拦截失败和�
     text('audio --help', /audio replay/), text('audio edit --help', /audio edit --json/));
   await prompt('检查原生命令', text('printf "%s" "$PI_FIXTURE"', /^ok$/),
     text('printf "audio list"', /^audio list$/), text('command -v audio || printf absent', /^absent$/));
-  await prompt('听 @a.wav', fails(cmd('audio attach a.wav && touch SHOULD_NOT_EXIST'), 'AUDIO_USAGE'),
-    fails(cmd('audio attach $(touch SHOULD_NOT_EXIST)'), 'AUDIO_USAGE'));
+  await prompt('听 @a.wav', fails(plain('audio attach a.wav && touch SHOULD_NOT_EXIST', /^\[AUDIO_USAGE\]/), true),
+    fails(plain('audio attach $(touch SHOULD_NOT_EXIST)', /^\[AUDIO_USAGE\]/), true));
   await assert.rejects(access(join(cwd, 'SHOULD_NOT_EXIST')));
   for (const timeout of [42, 43]) {
     await prompt('检查宿主拦截', { ...cmd('audio attach a.wav'), args: { command: 'audio attach a.wav', timeout },

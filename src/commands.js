@@ -106,14 +106,42 @@ function rows(argv, edit) {
   return batch(args).map((arg, index) => item(edit ? { id: arg, action: 'update', ...range } : { path: arg, ...range }, index, edit));
 }
 
+const outputHelp = '默认输出文本。用 --format json 或在末尾加 --json 输出 JSON；--json 后接数组仍表示批量输入。';
+
+function takeFormat(argv) {
+  let format;
+  for (let i = 0; i < argv.length && argv[i] !== '--';) {
+    const arg = argv[i];
+    // A bare trailing --json is distinct from --json '<batch>' in attach/edit.
+    const shorthand = arg === '--json' && i === argv.length - 1;
+    if (!shorthand && arg !== '--format' && !arg.startsWith('--format=')) { i++; continue; }
+    if (format) invalid('输出格式只能指定一次。');
+    format = shorthand ? 'json' : arg === '--format' ? argv[i + 1] : arg.slice('--format='.length);
+    if (format !== 'text' && format !== 'json') invalid('输出格式应为 text 或 json。');
+    argv.splice(i, arg === '--format' ? 2 : 1);
+  }
+  return format ?? 'text';
+}
+
 export function parseCommand(command) {
   const [program, action, ...argv] = words(command);
   if (program !== 'audio') invalid('不是 audio 命令。');
+  const format = takeFormat(argv);
+  try {
+    return { ...parseAction(action, argv), format };
+  } catch (err) {
+    // A valid output option also applies to argument errors.
+    err.format = format;
+    throw err;
+  }
+}
+
+function parseAction(action, argv) {
   if (!action || (['--help', '-h', 'help'].includes(action) && !argv.length)) {
-    return { help: [...usage.values()].join('\n') + '\n时间单位为秒。负起点从文件末尾计算。仅收听用户 @ 的录音。' };
+    return { help: [...usage.values()].join('\n') + '\n时间单位为秒。负起点从文件末尾计算。\n' + outputHelp };
   }
   if (!usage.has(action)) invalid('未知子命令。');
-  if (argv.length === 1 && ['--help', '-h'].includes(argv[0])) return { help: usage.get(action) };
+  if (argv.length === 1 && ['--help', '-h'].includes(argv[0])) return { help: usage.get(action) + '\n' + outputHelp };
   if (['list', 'clear'].includes(action) && argv.length) invalid('该子命令不接受参数。');
   switch (action) {
     case 'list': return { name: 'list', args: {} };

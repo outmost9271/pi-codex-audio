@@ -21,9 +21,28 @@ test('帮助覆盖全部子命令；列表、清空不接收额外参数', () =>
     assert.match(parseCommand('audio --help').help, match);
     assert.match(parseCommand(`audio ${action} --help`).help, match);
   }
-  assert.deepEqual(parseCommand('audio list'), { name: 'list', args: {} });
-  assert.deepEqual(parseCommand('audio clear'), { name: 'edit', args: { clear: true } });
+  assert.deepEqual(parseCommand('audio list'), { name: 'list', args: {}, format: 'text' });
+  assert.deepEqual(parseCommand('audio clear'), { name: 'edit', args: { clear: true }, format: 'text' });
   ['audio clear a1', 'audio list --all', 'audio upload x', 'audio --help x'].forEach(invalid);
+});
+
+test('文本为默认输出，格式选项独立于批量输入并尊重文件名分隔符', () => {
+  for (const command of ['info a.wav', 'list', 'clear', 'attach a.wav', 'replay a1', 'edit a1 --end 1', 'detach a1',
+    `attach --json '[{"path":"a --format json.wav"}]'`, `edit --json '[{"id":"a1","action":"remove"}]'`]) {
+    const parsed = parseCommand(`audio ${command}`);
+    assert.equal(parsed.format, 'text');
+    for (const flag of ['--format json', '--format=json', '--json']) {
+      assert.deepEqual(parseCommand(`audio ${command} ${flag}`), { ...parsed, format: 'json' });
+    }
+  }
+  assert.match(parseCommand('audio info --help').help, /--format json/);
+  assert.equal(parseCommand('audio list --format text').format, 'text');
+  assert.deepEqual(parseCommand('audio info --format json -- --json --format=json'), {
+    name: 'info', args: { files: ['--json', '--format=json'] }, format: 'json',
+  });
+  assert.deepEqual(args('audio attach -- --json'), { items: [{ path: '--json' }] });
+  for (const command of ['list --format', 'clear --format xml', 'list --format=json --json',
+    'attach a.wav --format text --format json']) invalid('audio ' + command);
 });
 
 test('路径按字面解析：中文、空格、转义、单引号、带减号的路径和批量时间范围', () => {

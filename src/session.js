@@ -75,8 +75,7 @@ export class AudioSession {
     this.controller = new AbortController();
   }
 
-  // Only actual user input selects paths. No file reads, path expansion from
-  // assistant messages or tool outputs, or implicit directory access here.
+  // Mentions are optional aliases for display and resolving a copied @ prefix.
   select(text, cwd) {
     for (const match of text.matchAll(MENTION)) {
       const path = match[1] ?? match[2] ?? match[3].replace(/\.$/, '');
@@ -96,10 +95,12 @@ export class AudioSession {
     return job;
   }
 
-  selected(path, cwd) {
-    let file = normal(path, cwd);
-    if (!this.paths.has(file) && path.startsWith('@')) file = normal(path.slice(1).replace(/^"(.*)"$/, '$1'), cwd);
-    if (!this.paths.has(file)) throw failure('AUDIO_NOT_SELECTED', '仅可使用用户在本会话明确 @ 的音频。含空格时请使用 @"路径"。', { path });
+  resolveFile(path, cwd) {
+    const file = normal(path, cwd);
+    if (path.startsWith('@') && !this.paths.has(file)) {
+      const alias = normal(path.slice(1).replace(/^"(.*)"$/, '$1'), cwd);
+      if (this.paths.has(alias)) return alias;
+    }
     return file;
   }
 
@@ -109,7 +110,7 @@ export class AudioSession {
       const files = [];
       for (const path of args.files) {
         try {
-          const file = this.selected(path, cwd);
+          const file = this.resolveFile(path, cwd);
           const { sha256, ...info } = await this.media.probe(file, signal);
           files.push({ path, ...info, estimated_tokens: Math.ceil(info.duration * 10),
             associated: [...this.slots.values()].filter(s => s.file === file && s.sourceHash === sha256).map(s => s.id) });
@@ -153,7 +154,7 @@ export class AudioSession {
           throw failure('AUDIO_ATTACH', '请使用 path 和可选范围，或仅用 id 重听。修改范围请用 audio edit。');
         }
         const prior = item.id !== undefined ? lookup(this.slots, item.id) : undefined;
-        const file = prior?.file ?? this.selected(item.path, cwd);
+        const file = prior?.file ?? this.resolveFile(item.path, cwd);
         if (!metadata.has(file)) metadata.set(file, await this.media.probe(file, signal));
         const info = metadata.get(file);
         if (prior && prior.sourceHash !== info.sha256) throw failure('AUDIO_CHANGED', '源文件已变化，请移除旧关联并重新选择。');
@@ -170,7 +171,8 @@ export class AudioSession {
         }
         if (clip.bytes.length > 100 * 1024 ** 2) throw failure('AUDIO_FILE_LIMIT', '成品文件超过 100 MiB。');
         clips.set(id, clip);
-        next.set(id, { ...candidate, id, path: this.paths.get(file), samples: clip.samples, sourceHash: clip.sourceHash });
+        const path = prior?.path ?? this.paths.get(file) ?? item.path;
+        next.set(id, { ...candidate, id, path, samples: clip.samples, sourceHash: clip.sourceHash });
         activate.add(id);
         // Bound in-flight buffers independently of the requested batch size.
         // Unedited links may still be removed later in this batch. Only count

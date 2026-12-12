@@ -1,6 +1,6 @@
 # pi-codex-audio
 
-让 Pi 中的 `openai-codex/gpt-6.3-astra` 按需听取本地录音。直接在对话里用 `@` 指出文件，模型按需读取随包的 [audio 技能](skills/audio/SKILL.md)，通过现有的 `bash` 工具调用虚拟命令。**不新增原生工具，不安装可执行文件，不修改 PATH**，不需要单独的转写服务或平台 API 密钥。
+让 Pi 中的 `openai-codex/gpt-6.3-astra` 按需听取本地录音。对话中可直接写文件路径，也可用 `@` 选择文件。模型按需读取随包的 [audio 技能](skills/audio/SKILL.md)，通过现有的 `bash` 工具调用虚拟命令。**不新增原生工具，不安装可执行文件，不修改 PATH**，不需要单独的转写服务或平台 API 密钥。
 
 **这是第三方扩展。** 它复用 Pi 已有的 ChatGPT Codex 订阅登录，把选中的音频片段上传到 OpenAI，再以原生 `input_audio.file_id` 供模型理解。使用订阅额度。订阅后端并非稳定的公开插件接口；可用性、保留时间和限制可能随账户或服务端变化。
 
@@ -9,17 +9,17 @@
 已验证环境：Linux、Pi 1.10.0、FFmpeg 7.1。系统的 `ffmpeg` 和 `ffprobe` 需在 `PATH` 中，支持可寻址的 `fd:` 输入协议。扩展没有独立的 npm 运行时依赖。
 
 ```sh
-pi install git:github.com/outmost9271/pi-codex-audio@v0.2.0
+pi install git:github.com/outmost9271/pi-codex-audio@v0.3.0
 ```
 
-升级后在 Pi 里 `/reload` 或重启。用 `/login openai-codex` 登录，选择 `openai-codex/gpt-6.3-astra`。请启用技能发现、`read` 和 `bash`，不要把插件的技能目录排除在加载范围之外。若曾手动配置旧版四个工具的白名单，请移除这些旧名称。切换版本后需重新 `@` 选择文件，已有上传缓存可复用。
+升级后在 Pi 里 `/reload` 或重启。用 `/login openai-codex` 登录，选择 `openai-codex/gpt-6.3-astra`。请启用技能发现、`read` 和 `bash`，不要把插件的技能目录排除在加载范围之外。若曾手动配置旧版四个工具的白名单，请移除这些旧名称。切换版本后已有上传缓存可复用。
 
 ## 使用
 
 在 **Pi 交互对话中** 输入，例如：
 
 ```text
-听 @会议.mp3 的第 3 到第 5 分钟，列出决定的三件事。
+听 会议.mp3 的第 3 到第 5 分钟，列出决定的三件事。
 对比 @启动前.wav 和 @启动后.wav 各自最后 15 秒，描述声音差异。
 只检查 @"客户 访谈.m4a" 和 @会议.mp3 的文件信息，不要上传。
 现在关联着哪些片段？把第一段换成最后 30 秒，取消第二段。
@@ -27,9 +27,9 @@ pi install git:github.com/outmost9271/pi-codex-audio@v0.2.0
 重新听一下 a1，核实具体措辞。然后取消全部关联。
 ```
 
-- 文件名包含空格时使用 `@"文件 路径.wav"`。不要使用单独的命令行参数 `pi @录音.wav`：Pi 会在扩展收到消息之前按文本处理它。RPC 可用 `prompt` 的 `message` 字段传入相同的自然语言。
-- `@` 只是让扩展在当前会话可以使用该路径，**不是立刻上传**。元数据查询不上传；请求听取时才上传所选内容或复用已有引用。扩展允许再次使用本会话已选的文件；这不是对 Pi 其他工具或扩展的访问限制。
-- 关联和收听是两件事。关联保留在当前会话内存中；成功新增、重听或更新时，只在相应工具结果后的推理中附加此次请求的片段。后续请求不再由插件附加旧音频。压缩、断线或移除历史音频时，增量传输可能回退到完整历史重放。切换会话、分支、模型、重载或退出后需重新 `@` 选择文件。
+- 文件名包含空格时可写 `"文件 路径.wav"` 或 `@"文件 路径.wav"`。不要使用单独的命令行参数 `pi @录音.wav`：Pi 会在扩展收到消息之前按文本处理它。RPC 可用 `prompt` 的 `message` 字段传入相同的自然语言。
+- 模型可直接按本地路径查询或听取音频，无需用户先 `@` 文件。元数据查询不上传；请求听取时才上传所选内容或复用已有引用。
+- 关联和收听是两件事。关联保留在当前会话内存中；成功新增、重听或更新时，只在相应工具结果后的推理中附加此次请求的片段。后续请求不再由插件附加旧音频。压缩、断线或移除历史音频时，增量传输可能回退到完整历史重放。切换会话、分支、模型、重载或退出后，原有关联会清空。
 - 取消关联既不修改本地文件，也不清除已有文字记录或远端文件。**只上传你愿意让 OpenAI 处理及保留的内容**。完整透传的文件可能包含原有元数据。其他能读取请求载荷的扩展也能看到文件引用。
 
 ## 模型使用的虚拟命令
@@ -46,11 +46,20 @@ pi install git:github.com/outmost9271/pi-codex-audio@v0.2.0
 | `audio edit a1 --end 240` | 改范围并听取，未指定的边界保留原值。 |
 | `audio detach a1 a2` / `audio clear` | 取消指定关联或清空全部关联。 |
 
-不同范围、混合重听，以及需要同时提交的多项变更使用 JSON 数组：
+默认返回中文文本，每个文件或片段一行。例如 `audio list` 的输出：
+
+```text
+a1  会议.mp3  180–300 秒  就绪
+合计 120 秒，约 1200 词元，剩余约 1278 秒。
+```
+
+需要原有的完整 JSON 结果时，在子命令后加 `--format json`（也可写 `--format=json`），或在命令末尾加 `--json`，例如 `audio list --json`、`audio info a.wav --format json`。格式只作用于当次调用，包括业务错误；帮助始终为文本。用 `--` 分隔文件名时，输出选项放在 `--` 之前。
+
+`attach` 和 `edit` 的 `--json '数组'` 仍然表示**批量输入**，不改变输出格式。不同范围、混合重听，以及需要同时提交的多项变更可写成：
 
 ```bash
 audio attach --json '[{"path":"会议.mp3","start":180,"end":300},{"path":"启动.wav","start":-15},{"id":"a1"}]'
-audio edit --json '[{"id":"a1","action":"update","start":150},{"id":"a2","action":"remove"}]'
+audio edit --json '[{"id":"a1","action":"update","start":150},{"id":"a2","action":"remove"}]' --format json
 ```
 
 扩展在 `tool_execution_start` 记住原始命令，在 `tool_call` 把匹配的执行内容换成空操作 `:`，只在宿主允许执行且空操作成功后才处理 `tool_result`。原生 Bash 仍会启动；插件不覆盖它，也不会把虚拟命令原文交给 Shell。`before_provider_request` 仅给匹配的调用编号和原始命令附加文件引用。普通 Bash 调用不参与这套流程。
@@ -78,7 +87,7 @@ audio edit --json '[{"id":"a1","action":"update","start":150},{"id":"a2","action
 # Node.js 22，Linux，FFmpeg 7.1；包含 Pi 回环集成测试
 PI_BIN="$(command -v pi)" node --test test/*.test.js
 # 指向其他安装副本时，可额外设置 PI_AUDIO_EXT=/path/to/src/index.js
-pi remove git:github.com/outmost9271/pi-codex-audio@v0.2.0
+pi remove git:github.com/outmost9271/pi-codex-audio@v0.3.0
 ```
 
 测试在临时目录合成媒体，使用假身份、回环模型和模拟文件服务；不访问真实订阅。未设置 `PI_BIN` 时跳过 Pi 集成测试。详见[验证记录](VALIDATION.md)。

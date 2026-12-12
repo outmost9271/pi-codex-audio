@@ -1,14 +1,15 @@
 import { join } from 'node:path';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { isAudioCommand, parseCommand } from './commands.js';
+import { formatOutput } from './output.js';
 import * as media from './media.js';
 import { AudioSession, errorData } from './session.js';
 import { FileCache, FileService, identity, supports, failure } from './storage.js';
 
 export default function main(pi) { registerAudio(pi); }
 
-function result(value, started) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
+function result(value, started, format) {
+  const text = formatOutput(value, format);
   const isError = value.success === false;
   return {
     content: [{ type: 'text', text }], isError,
@@ -24,7 +25,7 @@ function savedSequence(entries, initial) {
   for (const entry of entries) {
     const msg = entry.message;
     if (msg?.role !== 'toolResult') continue;
-    // Read only the sequence counter. Never restore file permissions or links
+    // Read only the sequence counter. Never restore aliases or links
     // from history, including sessions created with the pre-0.2 tools.
     const value = msg.toolName === 'bash' ? msg.details?.audioSequence : undefined;
     if (Number.isSafeInteger(value) && value <= 999_999_999_999) sequence = Math.max(sequence, value);
@@ -107,10 +108,13 @@ export function registerAudio(pi, mock) {
     if (!call?.release || event.isError) return;
     const signals = [ctx.signal, call.timeout, call.session.controller.signal].filter(Boolean);
     const signal = AbortSignal.any(signals);
+    let format;
     try {
       await call.previous;
+      const parsed = parseCommand(call.command);
+      format = parsed.format;
       signal.throwIfAborted();
-      const { name, args, help } = parseCommand(call.command);
+      const { name, args, help } = parsed;
       if (help) return result(help, call.started);
       if (!supports(ctx.model, mock)) throw failure('UNSUPPORTED_MODEL', '音频仅支持官方 Codex 订阅的 GPT-6.3 Astra。');
       let cache;
@@ -119,7 +123,7 @@ export function registerAudio(pi, mock) {
         signal.throwIfAborted();
         if (owner && owner !== auth.key) {
           reset();
-          throw failure('AUDIO_ACCOUNT', '订阅账户已切换，旧关联已清空，请重新 @ 文件。');
+          throw failure('AUDIO_ACCOUNT', '订阅账户已切换，旧关联已清空，请重新关联文件。');
         }
         owner = auth.key;
         cache = new FileCache(root, new FileService(auth, mock?.fetch, pi.getSettings().httpProxy));
@@ -127,13 +131,13 @@ export function registerAudio(pi, mock) {
       }
       const data = await call.session.run({ name, args, cwd: ctx.cwd, signal,
         callId: event.toolCallId, command: call.command, cache });
-      const response = result(data, call.started);
+      const response = result(data, call.started, format);
       if (data.attached) response.details = { audioSequence: call.session.seq };
       return response;
     } catch (err) {
       if (call.timeout?.aborted) err = failure('AUDIO_TIMEOUT', '音频操作超时。');
       else if (signal.aborted && err?.code !== 'AUDIO_ACCOUNT') err = failure('AUDIO_CANCELLED', '音频操作已取消。');
-      return result(errorData(err), call.started);
+      return result(errorData(err), call.started, format ?? err.format);
     } finally { call.release(); }
   });
   pi.on('tool_execution_end', event => {
