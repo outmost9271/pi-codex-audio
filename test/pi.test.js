@@ -16,7 +16,7 @@ const extension = process.env.PI_AUDIO_EXT
 const options = { skip: !bin && "未设置 PI_BIN", timeout: 60_000 };
 const model = "gpt-6.3-astra";
 const toolNames = ["bash", "read"];
-const skill = resolve(extension, "../../skills/audio/SKILL.md");
+const skill = resolve(extension, "../../skills/codex-audio/SKILL.md");
 
 // 仅将方法、原始 URL 和请求体交给固定的回环地址；不转发认证头，也不跟随重定向。
 function entry(origin) {
@@ -323,7 +323,7 @@ async function run(t, exercise) {
   assert.equal(state.model.id, model);
   assert.equal(state.model.baseUrl, origin);
   const commands = await rpc('get_commands');
-  assert.equal(commands.commands.filter(c => c.name === 'skill:audio').length, 1);
+  assert.equal(commands.commands.filter(c => c.name === 'skill:codex-audio').length, 1);
   const history = [];
   async function prompt(message, ...calls) {
     script = calls.map((c, i) => [c].flat().map((one, j) => ({ ...one, id: `call_${serial + i + 1}_${j}` })));

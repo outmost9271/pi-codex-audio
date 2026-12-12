@@ -1,5 +1,5 @@
 ---
-name: audio
+name: codex-audio
 description: 听取、转写、分析、比较音频，查询录音信息或管理关联时，先读取此技能。已关联片段随每次模型请求自动附带，追问可直接分析。需要操作时用 Pi 的 bash 直接执行虚拟 audio 命令，不要用 read 读取录音。
 ---
 
